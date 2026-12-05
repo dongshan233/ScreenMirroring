@@ -44,11 +44,15 @@ GRADLE="$HOME/.gradle/wrapper/dists/gradle-8.14-all/8mguqc37c200i71ledpgw8n5m/gr
 "$GRADLE" :app:assembleNormalDebug :app:assembleSystemDebug :receiver:assembleDebug --no-daemon
 ```
 
-> **网络 / 代理**：本机 `~/.gradle/gradle.properties` 写死了失效代理 `127.0.0.1:7899`，
-> 工程根 `gradle.properties` 已用 `systemProp.*` 覆盖为当前可用代理 `127.0.0.1:50359`
-> （工程级优先于用户级）。另外 `~/.gradle/init.d/china-mirrors.gradle` 会为插件解析注入阿里云镜像。
-> 换机器或代理端口变化时，请修改/删除 `gradle.properties` 末尾 4 行代理配置，或改用命令行
-> `-Dhttp.proxyHost=... -Dhttp.proxyPort=...`，不要把本机环境配置带进仓库。
+**网络 / 代理**：本仓库的 `gradle.properties` **不含任何机器特定的代理配置**，clone 后可直接构建。若本机需要代理，用命令行临时传入（或写到用户级 `~/.gradle/gradle.properties`，不入库）：
+
+```bash
+"$GRADLE" -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7899 \
+          -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7899 \
+          :app:assembleNormalDebug --no-daemon
+```
+
+> 注：`~/.gradle/init.d/china-mirrors.gradle` 这类 init script 会为插件解析注入阿里云镜像，属于本机配置，与仓库无关。
 
 ---
 
@@ -252,7 +256,7 @@ done
 | 1 | `Unresolved reference: normalImplementation / systemImplementation`（`app/build.gradle.kts`） | AGP 的 flavor 专属 configuration 是运行时动态创建的，Kotlin DSL 不会生成类型安全访问器 | 改为 `add("normalImplementation", project(":capture-normal"))` / `add("systemImplementation", ...)` |
 | 2 | `MotionEvent.obtain(...)` 无匹配重载，连带 `source` / `recycle` 报 unresolved（`core/.../TouchDispatcher.kt`） | 误用了不存在的 10 参数重载；`me` 退化为 ErrorType 后连锁报错 | 改用 12 参数标准重载：`(downTime, eventTime, action, x, y, pressure, size, metaState, xPrecision, yPrecision, deviceId, edgeFlags)` |
 
-网络侧：全局 Gradle 代理 `127.0.0.1:7899` 已失效，工程级覆盖为 `50359` 后 `dl.google.com` / `maven.aliyun.com` / `repo.maven.apache.org` 探测均返回 200，依赖解析正常。
+网络侧（历史记录）：验证期间全局 Gradle 代理 `127.0.0.1:7899` 曾失效，当时临时在工程级 `gradle.properties` 覆盖为 `50359` 使依赖解析恢复；**该覆盖已从仓库移除**，现在构建不依赖任何机器特定的代理配置，需要代理时按 §1 用命令行传入。
 
 ### 10.3 架构约束静态验证
 
