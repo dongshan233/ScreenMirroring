@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:name="com.example.mirror.app.MirrorApp"
+        android:allowBackup="false"
+        android:label="ScreenMirror"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity
+            android:name="com.example.mirror.app.MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- fgsType 由 productFlavor 注入：normal=mediaProjection / system=specialUse -->
+        <service
+            android:name="com.example.mirror.app.MirrorService"
+            android:exported="false"
+            android:foregroundServiceType="${fgsType}">
+            <!-- 仅 system flavor 的 specialUse 会读取；normal 的 mediaProjection 忽略此属性 -->
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="screen_mirroring" />
+        </service>
+    </application>
+
+</manifest>

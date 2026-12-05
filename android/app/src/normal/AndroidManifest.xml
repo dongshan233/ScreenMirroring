@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Android 14 (API 34) 起 mediaProjection 类型 FGS 的必需权限 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+
+    <application>
+        <!-- 授权中转页：不可见、不进最近任务，拿到 consent 后立刻启动 MirrorService -->
+        <activity
+            android:name="com.example.mirror.app.ConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true" />
+    </application>
+
+</manifest>

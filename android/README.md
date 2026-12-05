@@ -1,0 +1,270 @@
+# ScreenMirroring Android 工程
+
+上位文档：`../双安卓设备投屏方案-系统可控版.md`（原方案）与 `../双安卓设备投屏方案-一套代码两种部署形态-实施流程.md`（流程文档）。
+
+本工程按流程文档落地：**一个 Gradle 多模块工程、两个可独立安装的 APK**。
+
+| 产物 | 模块 | 形态 | 依赖 |
+| --- | --- | --- | --- |
+| 发送端 | `:app` | `normalDebug` / `systemDebug` 两个 flavor | `:core` + 对应 `:capture-*` |
+| 接收端 | `:receiver` | 普通 App，无 flavor | 仅 `:core` |
+| 公共层 | `:core` | library，两种形态零改动 | AndroidX + coroutines |
+| 采集层 | `:capture-normal` / `:capture-system` | library，唯一差异层 | 仅 `:core` |
+
+> **交付状态（本机实测）**：Gradle 8.14 + AGP 8.8.0 + JDK 17 + compileSdk 34 下，
+> `:app:assembleNormalDebug` / `:app:assembleSystemDebug` / `:receiver:assembleDebug`
+> 三个变体全部 **BUILD SUCCESSFUL**（见 §3 产物与 §10 验证记录）。
+> 静态一致性检查（包路径、模块边界、Manifest、接口闭环、依赖方向）也已通过。
+> 但**未做真机运行**：授权弹窗、采集出图、延迟、丢包恢复等运行期行为仍需按 §4 在目标设备验证。
+
+---
+
+## 1. 环境要求
+
+| 项 | 值 |
+| --- | --- |
+| JDK | 17 |
+| Gradle | 8.14 |
+| Android Gradle Plugin | 8.8.0 |
+| Kotlin | 2.0.0 |
+| compileSdk / targetSdk | 34 |
+| minSdk | 26 |
+| 真机 | 发送端 Android 14/15，接收端任意 ≥26 |
+
+版本集中在 `gradle/libs.versions.toml`，不要在各模块硬编码。
+
+仓库只提供了 `gradle/wrapper/gradle-wrapper.properties`，**未包含 `gradle-wrapper.jar` 与 `gradlew` 脚本**（二进制文件不生成）。用 Android Studio 打开会自动补齐；本机可直接用已缓存的发行版构建 / 生成 wrapper：
+
+```bash
+# 本机实测环境（Windows / Git Bash）
+export JAVA_HOME="/c/Program Files/Java/jdk-17"   # 默认 JAVA_HOME 指向 JDK 8，AGP 8.8 必须切到 17
+export PATH="$JAVA_HOME/bin:$PATH"
+GRADLE="$HOME/.gradle/wrapper/dists/gradle-8.14-all/8mguqc37c200i71ledpgw8n5m/gradle-8.14/bin/gradle"
+"$GRADLE" wrapper --gradle-version 8.14 --distribution-type bin
+"$GRADLE" :app:assembleNormalDebug :app:assembleSystemDebug :receiver:assembleDebug --no-daemon
+```
+
+> **网络 / 代理**：本机 `~/.gradle/gradle.properties` 写死了失效代理 `127.0.0.1:7899`，
+> 工程根 `gradle.properties` 已用 `systemProp.*` 覆盖为当前可用代理 `127.0.0.1:50359`
+> （工程级优先于用户级）。另外 `~/.gradle/init.d/china-mirrors.gradle` 会为插件解析注入阿里云镜像。
+> 换机器或代理端口变化时，请修改/删除 `gradle.properties` 末尾 4 行代理配置，或改用命令行
+> `-Dhttp.proxyHost=... -Dhttp.proxyPort=...`，不要把本机环境配置带进仓库。
+
+---
+
+## 2. 目录结构
+
+```
+android/
+├── app/                          # 发送端 application
+│   ├── src/main/                 # 公共：MirrorApp / MainActivity / MirrorService
+│   │                            #      MirrorPipeline / ControlServer / CoreModule / AppConfig
+│   ├── src/normal/               # normal 专属：ConsentActivity / NormalFlavorModule / Manifest
+│   └── src/system/               # system 专属：BootReceiver / SystemFlavorModule / Manifest
+├── core/                         # 两种形态完全共用
+│   ├── api/                      # ScreenSource / ScreenSession / ConsentRepository / AppFlowCoordinator
+│   ├── codec/                    # CodecConfig / MirrorEncoder / FrameDecoder / EncodedFrameSink
+│   ├── rtp/                      # RtpPacketizer / RtpDepacketizer / UdpSender / RtpReceiver
+│   ├── session/                  # ControlFrame / TokenAuth / DiscoveryClient / SessionManager
+│   ├── touch/                    # CoordinateMapper / TouchProtocol / TouchDispatcher
+│   ├── recovery/                 # RecoveryController
+│   └── util/                     # Bytes（大端读写）
+├── capture-normal/               # MediaProjectionSource + InMemoryConsentRepository
+├── capture-system/               # PlatformCaptureSource + NoOpConsentRepository（骨架）
+├── receiver/                    # 接收端 application
+└── signing/                      # platform.pk8 / platform.x509.pem / platform.jks（.gitignore）
+```
+
+依赖单向：`:core ← :capture-* ← :app`、`:core ← :receiver`，无循环、无跨层反向引用。
+
+---
+
+## 3. 首次编译
+
+```bash
+cd android
+./gradlew :app:assembleNormalDebug :app:assembleSystemDebug :receiver:assembleDebug
+```
+
+本机实测 `BUILD SUCCESSFUL in 54s`（156 tasks，66 executed / 8 from cache / 82 up-to-date），三个 APK 均产出：
+
+| APK | 路径 | 大小 | 说明 |
+| --- | --- | --- | --- |
+| normal 发送端 | `app/build/outputs/apk/normal/debug/app-normal-debug.apk` | 3.55 MB | 普通应用，MediaProjection 授权 |
+| system 发送端 | `app/build/outputs/apk/system/debug/app-system-debug.apk` | 3.55 MB | 需 platform 签名后才有系统权限 |
+| 接收端 | `receiver/build/outputs/apk/debug/receiver-debug.apk` | 3.29 MB | 普通应用 |
+
+```bash
+# 安装（两台设备各记一个 serial）
+adb -s <tx> install -r app/build/outputs/apk/normal/debug/app-normal-debug.apk
+adb -s <rx> install -r receiver/build/outputs/apk/debug/receiver-debug.apk
+```
+
+`systemDebug` 也可出包，但**真机验证前必须**把目标 ROM 的 `platform.pk8` / `platform.x509.pem` 放到 `signing/` 并转成 `platform.jks`（或构建后用 `apksigner` 重签）：
+
+```bash
+keytool-importkeypair -k signing/platform.jks -p android \
+  -pk8 signing/platform.pk8 -cert signing/platform.x509.pem -alias platform
+# 或
+apksigner sign --key signing/platform.pk8 --cert signing/platform.x509.pem \
+  --out signed.apk app/build/outputs/apk/system/debug/app-system-debug.apk
+```
+
+两个 flavor 的 `applicationId` 不同（`.normal` / `.system`），避免同包名不同签名导致 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。
+
+---
+
+## 4. 先跑通 normal（G1' → G2 → G3 → G4）
+
+### 4.1 配置两端地址
+
+| 文件 | 常量 | 含义 |
+| --- | --- | --- |
+| `app/src/main/.../AppConfig.kt` | `REMOTE_HOST` | 接收端 IP（发送端往哪里推流） |
+| `receiver/src/main/.../ReceiverConfig.kt` | `SENDER_HOST` | 发送端 IP（接收端回传触控 / KEYFRAME_REQ） |
+| `core/.../CodecConfig.kt` | `dumpH264` | G2 落盘验证时改 `true` |
+
+两端连同一局域网，先**固定 IP**，跳过广播发现与 token 握手（对应流程文档 G4 第一步）。
+
+### 4.2 G1' 授权与 FGS
+
+发送端点「开始投屏」→ 系统授权弹窗 → 同意 → `ConsentActivity` 把结果交给 `InMemoryConsentRepository` → 启动 `MirrorService`。
+
+```bash
+adb -s <tx> shell dumpsys activity services com.example.mirror.normal | grep -i foreground
+adb -s <tx> logcat -s MediaProjection:V MediaCodec:V MirrorEncoder:V
+```
+
+锁屏或点状态栏「停止投屏」chip，应看到 `MediaProjection.Callback.onStop()` → 通知引导重新授权，不崩溃、不留残留 VD。
+
+### 4.3 G2 采集编码（先落盘）
+
+`CodecConfig.dumpH264 = true` 重新出包，编码输出会写到发送端 `getExternalFilesDir(null)/mirror.h264`：
+
+```bash
+adb -s <tx> shell dumpsys display | grep -i "Display Device"
+adb -s <tx> shell screencap -d <displayId> /sdcard/vd.png && adb -s <tx> pull /sdcard/vd.png
+adb -s <tx> pull /sdcard/Android/data/com.example.mirror.normal/files/mirror.h264
+ffprobe -show_frames mirror.h264 | head && ffplay mirror.h264
+```
+
+出口：含 SPS/PPS + IDR、`vd.png` 非黑、`dumpsys display` 的 VD 尺寸 == codec 尺寸。
+
+### 4.4 G3 单设备回环
+
+把 `AppConfig.REMOTE_HOST` 临时改成 `127.0.0.1`，把接收端也装到发送端同一台设备上，验证 RTP / FU-A / 解码 / 渲染闭环：
+
+```bash
+adb -s <tx> shell tcpdump -i lo -w /sdcard/loop.pcap udp port 38521
+```
+
+出口：seq 连续、FU-A 分片边界正确、首帧 < 1 个 IDR 周期、Surface 出图。此处可用「采集→编码→发出→收到→解码→渲染」六点时间戳得到单设备基线延迟。
+
+### 4.5 G4 双端最小闭环
+
+恢复两端真实 IP，用双屏秒表同框法测延迟（不要用两台设备 logcat 时间戳相减，跨设备时钟不同步）。出口按原方案 §14.2 M1：均值 ≤80ms、P95 ≤120ms、旋转无花屏且未重建 VD、crop 对齐通过。
+
+---
+
+## 5. 切到 system flavor
+
+`normal` 链路验完后，切换不需要改 `core`、`:receiver`、`MirrorService`：
+
+1. Build Variant 选 `systemDebug`（或 `./gradlew :app:assembleSystemDebug`）；
+2. 放入目标 ROM 的 `platform.pk8` / `platform.x509.pem` → `platform.jks`，或构建后 `apksigner` 重签；
+3. Manifest 自动切到 `src/system`：`CAPTURE_VIDEO_OUTPUT` / `CAPTURE_SECURE_VIDEO_OUTPUT` / `RECEIVE_BOOT_COMPLETED`，`fgsType=specialUse` + subtype property；
+4. `SystemFlavorModule` 提供 `NoOpConsentRepository` 与 `PlatformCaptureSource`，`requiresReconsent=false`；
+5. `RecoveryController` **一行不改**，自动走静默重建分支。
+
+验证：
+
+```bash
+adb -s <tx> shell dumpsys package com.example.mirror.system | grep -A3 CAPTURE_VIDEO_OUTPUT
+# 期望 granted=true，且全程无 MediaProjection 授权弹窗
+```
+
+需要开机自启 / 不可卸载时才预置到 `/system/priv-app` 并补 `privapp-permissions-*.xml`（同分区 `/etc/permissions/`）；仅验证功能时 `adb install -r` 即可。
+
+---
+
+## 6. 已实现
+
+- `ScreenSource` 契约与两种实现，差异收敛为 `ConsentGate/Repository` 与 `requiresReconsent` 两处；
+- H.264 CBR + `KEY_LOW_LATENCY` 硬编、`requestSyncFrame()`、SPS/PPS 注入；
+- RTP/FU-A 打包解包、seq 跳变丢弃整个 AU、IDR pacing、90kHz 时间戳；
+- 异步硬解 + SurfaceView 渲染、抖动缓冲 1~2 帧、`KEY_CROP_*` 校正；
+- TCP 38522 控制通道（TOUCH / KEYFRAME_REQ / PLI）、坐标映射、主线程注入、`ACTION_CANCEL` 兜底；
+- normal 授权全流程（含重复点击清理旧 token）、mediaProjection FGS、停止后引导重新授权；
+- system 骨架 + 开机自启 receiver + `specialUse` FGS 声明。
+
+## 7. 已知简化（正式版需补）
+
+| 项 | 现状 | 对应原方案 |
+| --- | --- | --- |
+| 发现 / 鉴权 | `DiscoveryClient` / `TokenAuth` / `SessionManager` 已实现为可复用部件，但**运行时未全量接线**；G4 用固定 IP | §6.1 §6.3 |
+| TCP 单会话互斥 / 独立 HMAC / 限速 | `ControlServer` 未做 | §6.3 |
+| 多指触控 | `MotionEvent.obtain` 单指重载；多指需 `PointerProperties[]/PointerCoords[]` | §10.3 |
+| 模式 B Presentation | 只预留 `presentationRoot`，未实现 Presentation View 树 | §10.2 |
+| `KEYFRAME_REQ` ACK 重传 | `SessionManager.requestKeyFrameWithRetry()` 已实现，接收端 `onSeqJump` 目前直接调用 `TouchSender.sendKeyFrameRequest()`（无重传） | §5.2 |
+| 音频、S6 Wi-Fi Direct、ROM 增益 | 未实现 | §11 §12 |
+| token | `AppConfig.token` 是占位硬编码，**禁止用于正式设备**，应由二维码 / 配置带外注入 | §6.1 |
+
+## 8. 未验证（必须在目标环境做）
+
+- 编译已通过（§3），但**未跑真机**：normal 授权弹窗、采集出图、双端闭环均需实机验证；
+- `system` 形态的 `CAPTURE_VIDEO_OUTPUT granted=true`、`FLAG_SECURE` 采集、锁屏持续采集、开机 10s 自恢复、静默自愈；
+- 原方案 §14.2 全部验收项（延迟、5%/20% 丢包、2h 稳定性、LAN↔P2P 切换 20 次等）；
+- 不同厂商 `getHeightAlignment()` 的 32/64 对齐与 `KEY_CROP_*` 实际取值。
+
+## 9. 静态自检命令
+
+```bash
+cd android
+# 模块边界：core 不得引用 app / capture-*，app/main 不得引用 flavor 专属类
+grep -rn "com.example.mirror.app\|com.example.mirror.capture\|MediaProjection\|CAPTURE_VIDEO_OUTPUT" core/src/main/java
+grep -rn "com.example.mirror.capture\|ConsentActivity\|BuildConfig.FLAVOR" app/src/main
+# 包路径一致性
+for f in $(find . -name "*.kt"); do \
+  pkg=$(grep -m1 '^package ' "$f" | sed 's/^package //;s/;//'); \
+  path=$(dirname "$f" | sed 's|.*/java/||;s|/|.|g'); \
+  [ "$pkg" = "$path" ] || echo "MISMATCH $f"; \
+done
+```
+
+---
+
+## 10. 编译验证记录
+
+### 10.1 环境与结果
+
+| 项 | 值 |
+| --- | --- |
+| JDK | `C:\Program Files\Java\jdk-17`（17.0.10，LTS） |
+| Gradle | `~/.gradle/wrapper/dists/gradle-8.14-all/8mguqc37c200i71ledpgw8n5m/gradle-8.14` |
+| Android SDK | `C:\Sdk`（platforms 34/35/36、build-tools 34/35/36） |
+| 命令 | `:app:assembleNormalDebug :app:assembleSystemDebug :receiver:assembleDebug --no-daemon` |
+| 结果 | **BUILD SUCCESSFUL in 54s**，3 个 APK 全部产出，见 §3 |
+
+### 10.2 编译期修复（已合入代码）
+
+| # | 现象 | 根因 | 修复 |
+| --- | --- | --- | --- |
+| 1 | `Unresolved reference: normalImplementation / systemImplementation`（`app/build.gradle.kts`） | AGP 的 flavor 专属 configuration 是运行时动态创建的，Kotlin DSL 不会生成类型安全访问器 | 改为 `add("normalImplementation", project(":capture-normal"))` / `add("systemImplementation", ...)` |
+| 2 | `MotionEvent.obtain(...)` 无匹配重载，连带 `source` / `recycle` 报 unresolved（`core/.../TouchDispatcher.kt`） | 误用了不存在的 10 参数重载；`me` 退化为 ErrorType 后连锁报错 | 改用 12 参数标准重载：`(downTime, eventTime, action, x, y, pressure, size, metaState, xPrecision, yPrecision, deviceId, edgeFlags)` |
+
+网络侧：全局 Gradle 代理 `127.0.0.1:7899` 已失效，工程级覆盖为 `50359` 后 `dl.google.com` / `maven.aliyun.com` / `repo.maven.apache.org` 探测均返回 200，依赖解析正常。
+
+### 10.3 架构约束静态验证
+
+| 检查项 | 结果 |
+| --- | --- |
+| `:core` 是否反向引用 `app` / `capture-*` / `receiver` | 无匹配 ✅ |
+| `app/src/main` 是否出现 `BuildConfig.FLAVOR` 或 flavor 字符串分支 | 无匹配 ✅ |
+| 依赖方向 | `:core` 零依赖；`:capture-*`、`:receiver` 只依赖 `:core`；`:app` 依赖 `:core` + flavor 专属 `:capture-*`；`:app` 不依赖 `:receiver` ✅ |
+| Manifest 声明类 | `MirrorApp` / `MainActivity` / `MirrorService` / `ConsentActivity` / `BootReceiver` / `ReceiverActivity` 均有对应源码，且随 variant 正确合入 ✅ |
+| 形态切换点 | `flavorModule` 由 `src/normal`、`src/system` 各提供一份，`MirrorApp`（main）引用它，两个 variant 均编译通过 ✅ |
+
+> **结论**：「一套代码，两种部署形态」在**编译期已闭环**。切换形态不需要改 `core`、`:receiver`、
+> `MirrorService` 或任何上层链路，只替换 `ScreenSource` / `ConsentRepository` / `AppFlowCoordinator`
+> 三个 flavor 专属实现；`RecoveryController` 靠 `requiresReconsent` 一处布尔值分流，两种形态共用。
+> 剩下未闭环的是**运行期**（真机采集出图、双端延迟、丢包恢复、system 的 signature 权限授予）。
