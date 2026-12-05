@@ -84,5 +84,7 @@ adb -s <rx> install -r receiver/build/outputs/apk/debug/receiver-debug.apk
 | --- | --- |
 | 已完成 | 三个变体真实编译通过；静态一致性检查（模块边界、依赖方向、Manifest、包路径）通过 |
 | 已完成 | 「一套代码，两种部署形态」编译期闭环：切形态只换 3 个 flavor 专属实现，`core` / `receiver` / `MirrorService` 零改动 |
-| 待验证 | 真机：授权弹窗、采集出图、双端延迟、丢包恢复、`system` 的 signature 权限授予（按 §4 跑 G1'→G4） |
+| 已完成 | 双雷电 Android 14 模拟器 G1'→G4 **双端**实测：授权 / FGS、H.264 编码、RTP/FU-A、跨设备出图、触控回传、丢包恢复；过程中修复 4 个运行期 bug（见 `android/README.md` §10.4 / §10.6） |
+| 待验证 | 真机 / 真实局域网 UDP 直连：端到端延迟、丢包率、锁屏 / 状态栏 chip 行为、`system` 的 signature 权限授予（按 §4 跑 G1'→G4） |
+| 注意 | 双模拟器桥接模式实测**未生效**（两实例仍 `172.16.1.4/24` NAT 隔离），G4 是经宿主中继 + TCP 隧道跑通的，不等于真实 LAN 直连 |
 | 未实现 | 音频、S6 Wi-Fi Direct、ROM 增益、多指触控、模式 B Presentation、独立 HMAC 鉴权（见 `android/README.md` §7） |
