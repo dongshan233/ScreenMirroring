@@ -1,8 +1,8 @@
 package com.example.mirror.core.codec
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
-import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
@@ -30,15 +30,15 @@ class FrameDecoder(
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, cfg.width, cfg.height).apply {
             // 部分平台按 0 判非法或取极小默认值（原方案 §8.1）
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
+            // 不设置 KEY_LOW_LATENCY：部分 OMX 解码器（雷电模拟器的
+            // OMX.qcom.video.decoder.avc）对该 config 返回 UnsupportedIndex，
+            // 会导致 configure() 直接失败。低延迟由「完整 AU 才 feed」保证。
         }
 
         val ht = HandlerThread("MirrorDecoder").apply { start() }
         handlerThread = ht
-        val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        c.setCallback(object : MediaCodec.Callback() {
+        val handler = Handler(ht.looper)
+        val callback = object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
                 inputBuffers.offer(index)
                 drain()
@@ -55,11 +55,43 @@ class FrameDecoder(
             override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
                 onOutputFormat(format)
             }
-        }, Handler(ht.looper))
+        }
 
-        c.configure(format, surface, null, 0)
-        c.start()
-        codec = c
+        // 系统默认解码器在部分定制 ROM / 模拟器上不支持输出到 Surface
+        // （雷电的 OMX.qcom.video.decoder.avc 会 setPortMode 失败并让 configure 抛
+        // ERROR_UNSUPPORTED）。逐个尝试：真机走默认硬解，失败才回退 AOSP 软解。
+        val candidates = ArrayList<String?>().apply {
+            add(null) // null = MediaCodec.createDecoderByType，系统默认
+            runCatching {
+                MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.forEach { info ->
+                    if (!info.isEncoder && info.supportedTypes.contains(MediaFormat.MIMETYPE_VIDEO_AVC)) {
+                        val n = info.name
+                        if (n.startsWith("c2.android.") || n.startsWith("OMX.google.")) add(n)
+                    }
+                }
+            }
+        }
+        var lastError: Throwable? = null
+        for (name in candidates) {
+            val c = runCatching {
+                if (name == null) MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                else MediaCodec.createByCodecName(name)
+            }.getOrNull() ?: continue
+            try {
+                c.setCallback(callback, handler)
+                c.configure(format, surface, null, 0)
+                c.start()
+                codec = c
+                return
+            } catch (e: Throwable) {
+                lastError = e
+                runCatching { c.release() }
+            }
+        }
+
+        ht.quitSafely()
+        handlerThread = null
+        throw IllegalStateException("no usable AVC decoder for surface output", lastError)
     }
 
     /** @param presentationTimeUs 来自 RTP 时间戳换算，必须单调递增。 */

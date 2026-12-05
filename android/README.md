@@ -15,7 +15,10 @@
 > `:app:assembleNormalDebug` / `:app:assembleSystemDebug` / `:receiver:assembleDebug`
 > 三个变体全部 **BUILD SUCCESSFUL**（见 §3 产物与 §10 验证记录）。
 > 静态一致性检查（包路径、模块边界、Manifest、接口闭环、依赖方向）也已通过。
-> 但**未做真机运行**：授权弹窗、采集出图、延迟、丢包恢复等运行期行为仍需按 §4 在目标设备验证。
+> 运行期已在**双雷电 Android 14 模拟器（API 34 / x86_64）**完成 G1' → G3 实测：
+> 授权弹窗、mediaProjection FGS、VirtualDisplay、H.264 编码落盘、RTP/FU-A 解包、解码渲染、
+> seq 跳变 → KEYFRAME_REQ 恢复均通过（见 §10.4）。
+> **真机仍未验证**：延迟、丢包率、锁屏 / 状态栏 chip 行为、system 形态 signature 权限仍需按 §4 / §5 在目标设备确认。
 
 ---
 
@@ -215,7 +218,7 @@ adb -s <tx> shell dumpsys package com.example.mirror.system | grep -A3 CAPTURE_V
 
 ## 8. 未验证（必须在目标环境做）
 
-- 编译已通过（§3），但**未跑真机**：normal 授权弹窗、采集出图、双端闭环均需实机验证；
+- 编译（§3）与**雷电模拟器运行期 G1' → G3**（§10.4）已通过；但**未跑真机**：延迟、丢包、锁屏行为、双设备真实局域网闭环仍需实机验证；
 - `system` 形态的 `CAPTURE_VIDEO_OUTPUT granted=true`、`FLAG_SECURE` 采集、锁屏持续采集、开机 10s 自恢复、静默自愈；
 - 原方案 §14.2 全部验收项（延迟、5%/20% 丢包、2h 稳定性、LAN↔P2P 切换 20 次等）；
 - 不同厂商 `getHeightAlignment()` 的 32/64 对齐与 `KEY_CROP_*` 实际取值。
@@ -247,7 +250,7 @@ done
 | Gradle | `~/.gradle/wrapper/dists/gradle-8.14-all/8mguqc37c200i71ledpgw8n5m/gradle-8.14` |
 | Android SDK | `C:\Sdk`（platforms 34/35/36、build-tools 34/35/36） |
 | 命令 | `:app:assembleNormalDebug :app:assembleSystemDebug :receiver:assembleDebug --no-daemon` |
-| 结果 | **BUILD SUCCESSFUL in 54s**，3 个 APK 全部产出，见 §3 |
+| 结果 | **BUILD SUCCESSFUL**（首次 54s；运行期修复后多次增量复验 23~34s 通过），3 个 APK 全部产出，见 §3 |
 
 ### 10.2 编译期修复（已合入代码）
 
@@ -271,4 +274,51 @@ done
 > **结论**：「一套代码，两种部署形态」在**编译期已闭环**。切换形态不需要改 `core`、`:receiver`、
 > `MirrorService` 或任何上层链路，只替换 `ScreenSource` / `ConsentRepository` / `AppFlowCoordinator`
 > 三个 flavor 专属实现；`RecoveryController` 靠 `requiresReconsent` 一处布尔值分流，两种形态共用。
-> 剩下未闭环的是**运行期**（真机采集出图、双端延迟、丢包恢复、system 的 signature 权限授予）。
+> 运行期已在模拟器完成 G1' → G3（§10.4），剩下未闭环的是**真机验收项**。
+
+---
+
+### 10.4 运行期实测（双雷电模拟器，Android 14 / API 34 / x86_64）
+
+环境：`emulator-5554`（发送端）、`emulator-5556`（接收端），`adb` 34.0.5。
+两个实例均为 `ro.build.type=user` / `release-keys`，**无 root、无 platform 签名**。
+
+| 门禁 | 实测结果 | 证据 |
+| --- | --- | --- |
+| G1' 授权 + FGS | ✅ Android 14 标准 `MediaProjectionPermissionActivity` 弹窗；同意后 `isForeground=true types=00000020` | 截图 + `dumpsys activity services` |
+| G2 采集编码 | ✅ VirtualDisplay `ScreenMirror 1600x720@320dpi`；`c2.android.avc.encoder` 输出 SPS/PPS；`mirror.h264` 含 SPS×1 / PPS×1 / IDR×1 / P 帧×33 | `dumpsys display` + NALU 解析 |
+| G3 单设备回环 | ✅ RTP 收包 → FU-A 解包 → Annex B 组装 → 软解 → SurfaceView 出图；861 个 AU、pts 单调递增、`decoder output format: video/raw 1600x720` | 「无限镜像隧道」截图 |
+| 丢包恢复分支 | ✅ `RtpDepacketizer` 检测 seq 跳变 → 发 `KEYFRAME_REQ` → 发送端 `requestSyncFrame()` | logcat |
+| 控制通道 | ✅ 接收端 `TouchSender` 连到发送端 `ControlServer`（TCP 38522） | 中继日志 `ctrl_conns=1` |
+
+**本次实测发现并修复的 3 个运行期 bug**（编译期无法发现，已合入代码）：
+
+| # | 现象 | 根因 | 修复 |
+| --- | --- | --- | --- |
+| 1 | 启动即 `IllegalStateException: You need to use a Theme.AppCompat theme` | `MainActivity` / `ReceiverActivity` 继承 `AppCompatActivity`，但 Manifest 用平台主题 `@android:style/Theme.Material.Light.NoActionBar` | 两个 Activity 改为 `ComponentActivity`（代码未用任何 AppCompat 专有 API） |
+| 2 | `createVirtualDisplay()` 抛 `IllegalStateException: Must register a callback before starting capture` | Android 14 (API 34) Content Recording 强制要求 `registerCallback()` 早于 `createVirtualDisplay()`；原代码把注册放在 `ScreenSession.setOnStopped()`（acquire 返回之后） | 注册提前到 `MediaProjectionSource.acquire()` 内部，用 `AtomicReference` 桥接稍后挂载的 listener；`close()` 时 `unregisterCallback()`；新增 `StopReason.ProjectionStopped` |
+| 3 | 接收端 `MediaCodec.configure()` 返回 `ERROR_UNSUPPORTED`，`surfaceCreated` 中断、UDP 收流起不来 | 雷电的 `OMX.qcom.video.decoder.avc` 不支持 `KEY_LOW_LATENCY` config，也不支持输出 Surface 的 `DynamicANWBuffer` | `FrameDecoder` 去掉解码侧 `KEY_LOW_LATENCY`；增加候选解码器回退：默认硬解 configure 失败时改用 `c2.android.*` / `OMX.google.*` 软解（真机走默认，不受影响） |
+
+### 10.5 双模拟器的网络限制（G4 为何改用回环）
+
+雷电多开是 **NAT 隔离**：两个实例 IP 都是 `172.16.1.4/24`，宿主没有到该网段的路由
+（`ping 172.16.1.4` 不通），`10.0.2.2` 也不通；只有内部网关 `172.16.1.1` 可达，且
+guest 可以主动把 UDP 发到宿主物理网卡 IP。
+
+adb 侧：`forward tcp:X tcp:Y` / `reverse tcp:X tcp:Y` 可用，`forward tcp:X udp:Y` 可用，
+但 **host 端不支持 udp listener**（`adb forward udp:...` 报 `unknown socket specification`）；
+实测 `tcp → udp` 转发的数据未能稳定送进 guest 的 UDP 38521（接收端启动完整、但零包到达）。
+
+因此本次 G4 用**宿主中继 + adb forward** 只验证到「发送端持续推流（3000+ RTP 包 / 3.4 MB）、
+控制通道 TCP 连通」；最终闭环用 **G3 单设备回环**完成（`REMOTE_HOST` / `SENDER_HOST` 临时改
+`127.0.0.1`、接收端装到发送端同一实例），绕开 NAT。测试后配置已还原为占位 IP。
+
+真机 / 桥接模式复测 G4：
+
+1. 在雷电多开器开启**桥接模式**（需安装驱动、重启实例），让两个实例拿到同网段不同 IP；或直接用两台真机；
+2. 把 `AppConfig.REMOTE_HOST` 填接收端 IP、`ReceiverConfig.SENDER_HOST` 填发送端 IP，重新出包；
+3. 按 §4.5 用双屏秒表同框法测延迟，出口按原方案 §14.2 M1。
+
+> `system` 形态在这两个模拟器上**无法验证**：`user` 构建 + 无目标 ROM 的 platform key，
+> `CAPTURE_VIDEO_OUTPUT` 不会 granted；`FLAG_SECURE` 采集、锁屏持续、开机自启静默恢复
+> 必须在自编译 ROM 的真机上按 §5 复测。

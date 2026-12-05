@@ -7,7 +7,7 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
-import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.ComponentActivity
 import com.example.mirror.core.codec.FrameDecoder
 import com.example.mirror.core.rtp.RtpDepacketizer
 import com.example.mirror.core.rtp.RtpReceiver
@@ -20,7 +20,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /** 接收端普通 App：UDP 38521 收流 → 异步硬解 → SurfaceView(SCALE_ASPECT_FIT) 渲染。 */
-class ReceiverActivity : AppCompatActivity(), SurfaceHolder.Callback {
+class ReceiverActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val cfg = ReceiverConfig.codec
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mapper = CoordinateMapper()

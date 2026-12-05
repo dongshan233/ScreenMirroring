@@ -21,10 +21,15 @@ import com.example.mirror.core.api.SourceState
 import com.example.mirror.core.api.StopReason
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * normal 形态采集实现。Android 14+ 每个会话（一次 createVirtualDisplay）都要重新取 consent，
  * 因此每次 acquire() 都重新向 ConsentRepository 索取，绝不缓存 Intent / token。
+ *
+ * API 34 起 Content Recording 强制要求 createVirtualDisplay() 之前先 registerCallback()，
+ * 否则抛 IllegalStateException("Must register a callback before starting capture")。
+ * 回调必须先于 session 存在，故用 AtomicReference 把 onStop 事件桥接到稍后挂上的 listener。
  */
 class MediaProjectionSource(
     context: Context,
@@ -47,6 +52,18 @@ class MediaProjectionSource(
         val projection = mpm.getMediaProjection(consent.resultCode, consent.data)
             ?: throw CaptureFailedException("getMediaProjection returned null")
 
+        // Android 14 (API 34)：必须在 createVirtualDisplay() 之前注册，否则直接抛异常。
+        // 回调运行在 main looper，而 session 的 listener 由 Service 协程挂载，故用原子引用保证可见性。
+        val stoppedListener = AtomicReference<((StopReason) -> Unit)?>(null)
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                val reason = StopReason.ProjectionStopped
+                _state.value = SourceState.Stopped(reason)
+                stoppedListener.get()?.invoke(reason)
+            }
+        }
+        projection.registerCallback(callback, Handler(Looper.getMainLooper()))
+
         val flags = when (req.mode) {
             CaptureMode.MIRROR -> DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR
             CaptureMode.PRESENTATION ->
@@ -55,45 +72,47 @@ class MediaProjectionSource(
         } or if (req.secure) DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE else 0
 
         // VD 尺寸固定 == codec 尺寸；旋转由系统等比缩放，禁止 resize / 重建（§4.2）
-        val vd = projection.createVirtualDisplay(
-            "ScreenMirror",
-            req.width,
-            req.height,
-            req.dpi,
-            flags,
-            sink,
-            null,
-            null,
-        ) ?: run {
+        val vd = try {
+            projection.createVirtualDisplay(
+                "ScreenMirror",
+                req.width,
+                req.height,
+                req.dpi,
+                flags,
+                sink,
+                null,
+                null,
+            )
+        } catch (e: Throwable) {
+            projection.unregisterCallback(callback)
+            projection.stop()
+            throw e
+        }
+        if (vd == null) {
+            projection.unregisterCallback(callback)
             projection.stop()
             throw CaptureFailedException("createVirtualDisplay failed")
         }
 
         _state.value = SourceState.Running(vd.display.displayId)
-        return MediaProjectionSession(vd, projection) { reason ->
-            _state.value = SourceState.Stopped(reason)
-        }
+        return MediaProjectionSession(vd, projection, callback, stoppedListener)
     }
 
     private class MediaProjectionSession(
         private val vd: VirtualDisplay,
         private val projection: MediaProjection,
-        private val onState: (StopReason) -> Unit,
+        private val callback: MediaProjection.Callback,
+        private val stoppedListener: AtomicReference<((StopReason) -> Unit)?>,
     ) : ScreenSession {
         override val display: Display get() = vd.display
         override val requiresReconsent: Boolean = true
 
         override fun setOnStopped(listener: (StopReason) -> Unit) {
-            projection.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
-                    val reason = StopReason.UserRevoked
-                    onState(reason)
-                    listener(reason)
-                }
-            }, Handler(Looper.getMainLooper()))
+            stoppedListener.set(listener)
         }
 
         override fun close() {
+            projection.unregisterCallback(callback)
             vd.release()
             projection.stop()
         }
